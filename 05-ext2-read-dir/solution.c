@@ -87,6 +87,9 @@ int dump_dir(int img, int inode_nr)
 			} else if (dir_entry->file_type == 2 && dir_entry->inode != 0)
 			{
 				report_file(dir_entry->inode, DIR_ENTRY_TYPE_DIR, name);
+			} else if (dir_entry->inode == 0)
+			{
+				break;
 			}
 		}
 	}
