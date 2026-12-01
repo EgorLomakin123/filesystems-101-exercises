@@ -1,0 +1,72 @@
+#include <ext2_read_file.h>
+
+#include <ext2_blkiter.h>
+#include <fs_malloc.h>
+#include <errno.h>
+#include <unistd.h>
+
+int dump_inode_data(int img, int inode_nr, int out)
+{
+	int r;
+	struct ext2_fs *fs = NULL;
+	struct ext2_blkiter *i = NULL;
+	unsigned long write_offset = 0;
+
+	if ((r = ext2_fs_init(&fs, dup(img))))
+	{
+		return r;
+	}
+		
+	if ((r = ext2_blkiter_init(&i, fs, inode_nr)))
+	{
+		ext2_fs_free(fs);
+		return r;
+	}
+
+	unsigned long block_size = ext2_fs_get_block_size(fs);
+	unsigned long size_to_read = ext2_blkiter_get_file_size(i);
+	int *buff = fs_xmalloc(block_size);
+
+	for (;;) {
+		int blkno;
+		r = ext2_blkiter_next(i, &blkno);
+		if (r < 0)
+		{
+			goto out;
+		}
+		if (r == 0)
+		{
+			goto out;
+		}
+
+		unsigned long blk_offset = calculate_block_offset_by_block_number(fs, blkno);
+		size_t read_size = block_size;
+		if (size_to_read < block_size + write_offset)
+		{
+			read_size = size_to_read - write_offset;
+		}
+
+		r = pread(img, buff, read_size, blk_offset);
+		if (r < 0)
+		{
+			r = -errno;
+			goto out;
+		}
+		size_t write_size = r;
+		
+		r = pwrite(out, buff, write_size, write_offset);
+		if (r < 0)
+		{
+			r = -errno;
+			goto out;
+		}
+
+		write_offset += block_size;
+	}
+
+out:
+	fs_xfree(buff);
+	ext2_blkiter_free(i);
+	ext2_fs_free(fs);
+	return r;
+}
