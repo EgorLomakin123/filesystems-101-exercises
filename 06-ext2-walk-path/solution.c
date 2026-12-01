@@ -27,6 +27,7 @@ struct fileSearcher
 	struct fileInfo saved_file;
 	bool found;
 };
+static struct fileSearcher search;
 static struct fileSearcher *active_search = NULL; 
 
 void report_file(int inode_nr, char type, const char *name)
@@ -61,7 +62,9 @@ void report_file(int inode_nr, char type, const char *name)
 int write_path_part(const char* source, int offset, char* dest)
 {
 	int ind = 0;
-	while (source[offset+ind] != END_OF_STRING && source[offset+ind] != PATH_SEPARATOR)
+	while (source[offset+ind] != END_OF_STRING 
+		&& source[offset+ind] != PATH_SEPARATOR 
+		&& ind < DIR_ENTRY_MAXIMAL_NAME_LENGTH)
 	{
 		dest[ind] = source[offset+ind];
 		ind++;
@@ -72,13 +75,13 @@ int write_path_part(const char* source, int offset, char* dest)
 
 int dump_file(int img, const char *path, int out)
 {
-	// search for inode
 	int cur_ind = 0;
 	int r = 0;
+	active_search = &search;
 	char* path_part = fs_xmalloc(DIR_ENTRY_MAXIMAL_NAME_LENGTH);
 	active_search->target_name = path_part;
 	int cur_inode = EXT2_ROOT_INODE;
-	while (path[cur_ind] != PATH_SEPARATOR)
+	while (path[cur_ind] == PATH_SEPARATOR)
 	{
 		cur_ind++;
 		memset(path_part, 0, DIR_ENTRY_MAXIMAL_NAME_LENGTH);
@@ -94,16 +97,16 @@ int dump_file(int img, const char *path, int out)
 			r = -ENOENT;
 			goto out;
 		}
-		if (path[cur_ind] == PATH_SEPARATOR && active_search->saved_file.type != 'd')
+		if (path[cur_ind] == PATH_SEPARATOR && active_search->saved_file.type != FILE_INFO_TYPE_DIR)
 		{
 			r = -ENOTDIR;
 			goto out;
 		}
 		cur_inode = active_search->saved_file.inode_nr;
-		active_search->found = false;
 	}
-	r = dump_inode_data(img, active_search->saved_file.inode_nr, out);
+	r = dump_inode_data(img, cur_inode, out);
 out:
+	active_search = NULL;
 	fs_xfree(path_part);
 	return r;
 }
