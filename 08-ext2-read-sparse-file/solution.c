@@ -14,7 +14,7 @@ static int dump_extent_style_blk(int img, struct extent_style_block* extent_blk,
 	int r = 1;
 	unsigned long block_size = ext2_fs_get_block_size(fs);
 	int *buff = fs_xzalloc(COPY_BUF);
-	while(*file_size > 0) {
+	while(*file_size > 0 && extent_blk->block_count > 0) {
 		if (extent_blk->blkno == 0) {
 			size_t write_size = MIN(COPY_BUF, MIN(*file_size, extent_blk->block_count * block_size));
 			r = pwrite(out, buff, write_size, *write_offset);
