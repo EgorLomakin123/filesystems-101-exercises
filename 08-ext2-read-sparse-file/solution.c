@@ -8,13 +8,13 @@
 
 #define COPY_BUF (256 * 1024) // 256 KB is guaranteed to be a multiple of block size
 
-static int dump_extent_style_blk(int img, struct extent_style_block* extent_blk, unsigned long *write_offset, unsigned long *file_size,
-	 int out, struct ext2_fs* fs)
+static int dump_extent_style_blk(int img, struct extent_style_block* extent_blk, unsigned long *write_offset,
+	unsigned long *file_size, int out, struct ext2_fs* fs)
 {
 	int r = 1;
 	unsigned long block_size = ext2_fs_get_block_size(fs);
 	int *buff = fs_xzalloc(COPY_BUF);
-	while(extent_blk->block_count > 0) {
+	while(*file_size > 0) {
 		if (extent_blk->blkno == 0) {
 			size_t write_size = MIN(COPY_BUF, MIN(*file_size, extent_blk->block_count * block_size));
 			r = pwrite(out, buff, write_size, *write_offset);
@@ -23,7 +23,7 @@ static int dump_extent_style_blk(int img, struct extent_style_block* extent_blk,
 				goto out;
 			}
 			extent_blk->block_count -= write_size / block_size;
-			file_size -= write_size;
+			*file_size -= write_size;
 			*write_offset += write_size;
 			continue;
 		} 
