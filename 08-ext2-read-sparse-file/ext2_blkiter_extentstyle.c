@@ -231,7 +231,7 @@ static int ext2_read_block(struct ext2_fs *fs, __u32 block, void *buf)
 	if ((__u32)r != fs->block_size) {
 		return -EPROTO;
 	}
-	return 0;
+	return 1;
 }
 
 int ext2_fs_init(struct ext2_fs **fs, int fd)
