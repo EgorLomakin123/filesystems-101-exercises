@@ -89,19 +89,30 @@ struct ext2_blkiter {
 	enum ext2_inode_layer cur_layer;
 	struct ext2_indptr_layer indptr[3];
     int previous_blkno;
+    int hole_level;
 };
 
-// group - 0 based
-static __u32 calculate_blockgroup_offset(struct ext2_fs* fs, __le32 group)
+static unsigned long ext2_pow(int base, int exp)
 {
-	__u32 blockgroup_block = fs->sb.superblock_block + 1;
-	__u32 blockgroup_offset = blockgroup_block * fs->block_size + __le32_to_cpu(group) * BLOCK_GROUP_DESCRIPTOR_SIZE;
+    unsigned long result = 1;
+    for (int i = 0; i < exp; i++) {
+        result *= base;
+    }
+    return result;
+}
+
+// group - 0 based
+static __u32 calculate_blockgroup_offset(struct ext2_fs* fs, __u32 group)
+{
+	__u32 blockgroup_block = __le32_to_cpu(fs->sb.superblock_block) + 1;
+	__u32 blockgroup_offset = blockgroup_block * fs->block_size + group * BLOCK_GROUP_DESCRIPTOR_SIZE;
 	return blockgroup_offset;
 }
 
 static __u32 calculate_block_offset(struct ext2_fs *fs, __u32 block_group, __u32 block_index)
 {
-	__u32 block_offset = block_group * fs->block_size * fs->sb.blocks_per_group + block_index * fs->block_size;
+    __u32 group_size = __le32_to_cpu(fs->sb.blocks_per_group);
+	__u32 block_offset = block_group * fs->block_size * group_size + block_index * fs->block_size;
 	return block_offset;
 }
 
@@ -112,9 +123,9 @@ size_t ext2_fs_get_block_size(struct ext2_fs *fs)
 
 __u32 calculate_block_offset_by_block_number(struct ext2_fs *fs, unsigned int blkno)
 {
-    __u32 block_size = __le32_to_cpu(fs->sb.blocks_per_group);
-    __u32 block_group = blkno / block_size;
-    __u32 block_index = blkno % block_size;
+    __u32 group_size = __le32_to_cpu(fs->sb.blocks_per_group);
+    __u32 block_group = blkno / group_size;
+    __u32 block_index = blkno % group_size;
     return calculate_block_offset(fs, block_group, block_index);
 }
 
@@ -123,7 +134,7 @@ __u32 ext2_blkiter_get_file_size(struct ext2_blkiter *i)
     return __le32_to_cpu(i->inode->size);
 }
 
-int ext2_read_superblock(struct ext2_superblock *sb, int fd)
+static int ext2_read_superblock(struct ext2_superblock *sb, int fd)
 {
 	int r = pread(fd, sb, sizeof(struct ext2_superblock), BOOT_BLOCK_SIZE);
 	if (r < 0) {
@@ -132,14 +143,14 @@ int ext2_read_superblock(struct ext2_superblock *sb, int fd)
 	if (r != sizeof(struct ext2_superblock)) {
 		return -EPROTO;
 	}
-	if (sb->fs_state != FILESYSTEM_IS_CLEAN) {
+	if (__le16_to_cpu(sb->fs_state) != FILESYSTEM_IS_CLEAN) {
 		return -EPROTO;
 	}
 	return 0;
 }
 
 // group - 0 based
-int ext2_read_blockgroup_descriptor(struct ext2_fs *fs, __le32 group, struct ext2_blockgroup_descriptor *bgd)
+static int ext2_read_blockgroup_descriptor(struct ext2_fs *fs, __u32 group, struct ext2_blockgroup_descriptor *bgd)
 {
 	__u32 bgd_offset = calculate_blockgroup_offset(fs, group);
 	int r = pread(fs->fd, bgd, sizeof(struct ext2_blockgroup_descriptor), bgd_offset);
@@ -152,10 +163,9 @@ int ext2_read_blockgroup_descriptor(struct ext2_fs *fs, __le32 group, struct ext
 	return 0;
 }
 
-int ext2_check_inode_in_use(struct ext2_fs *fs, __le32 group, __le32 le_inode_index_in_group)
+static int ext2_check_inode_in_use(struct ext2_fs *fs, __u32 group, __u32 inode_index_in_group)
 {
 	uint8_t bitmap[fs->block_size];
-    __u32 inode_index_in_group = __le32_to_cpu(le_inode_index_in_group);
     __u32 blocks_per_group = __le32_to_cpu(fs->sb.blocks_per_group);
 	__u32 inode_bitmap_block = __le32_to_cpu(fs->bgds[group].inode_bitmap_address);
 	__u32 inode_bitmap_block_group = inode_bitmap_block / blocks_per_group;
@@ -165,6 +175,9 @@ int ext2_check_inode_in_use(struct ext2_fs *fs, __le32 group, __le32 le_inode_in
 	if (r < 0) {
 		return -errno;
 	}
+    if (r != (int)fs->block_size) {
+        return -EPROTO;
+    }
 	bool is_in_use = (bitmap[inode_index_in_group / 8] >> (inode_index_in_group % 8)) & 1;
 	if (!is_in_use) {
 		return -ENOENT;
@@ -173,7 +186,7 @@ int ext2_check_inode_in_use(struct ext2_fs *fs, __le32 group, __le32 le_inode_in
 }
 
 // ino - 1-based
-int ext2_read_inode(struct ext2_fs *fs, int ino, struct ext2_inode *inode)
+static int ext2_read_inode(struct ext2_fs *fs, int ino, struct ext2_inode *inode)
 {
 	if (ino < 1) {
 		return -EINVAL;
@@ -202,11 +215,11 @@ int ext2_read_inode(struct ext2_fs *fs, int ino, struct ext2_inode *inode)
 	return 0;
 }
 
-int ext2_read_block(struct ext2_fs *fs, __le32 le_block, void *buf)
+static int ext2_read_block(struct ext2_fs *fs, __u32 block, void *buf)
 {
-    __u32 block = __le32_to_cpu(le_block);
-	__u32 block_group = block / fs->sb.blocks_per_group;
-	__u32 block_index = block % fs->sb.blocks_per_group;
+    __u32 group_size = __le32_to_cpu(fs->sb.blocks_per_group);
+	__u32 block_group = block / group_size;
+	__u32 block_index = block % group_size;
 	if (block >= __le32_to_cpu(fs->sb.blocks_count)) {
 		return -EPROTO;
 	}
@@ -268,20 +281,8 @@ int ext2_blkiter_init(struct ext2_blkiter **i, struct ext2_fs *fs, int ino)
 	struct ext2_blkiter* new_iter = fs_xmalloc(sizeof(struct ext2_blkiter));
 	*i = new_iter;
 	new_iter->fs = fs;
-	new_iter->inode = fs_xmalloc(sizeof(struct ext2_inode));
-	int r = ext2_read_inode(fs, ino, new_iter->inode);
-	if (r < 0) {
-		ext2_blkiter_free(new_iter);
-		return r;
-	}
-	new_iter->max_pointers_in_block = fs->block_size / sizeof(__le32);
-    __u32 inode_size = __le32_to_cpu(new_iter->inode->size);
-	new_iter->blocks_to_read = inode_size / fs->block_size;
-	if (inode_size % fs->block_size != 0) {
-		new_iter->blocks_to_read++;
-	}
+    new_iter->max_pointers_in_block = fs->block_size / sizeof(__le32);
 	new_iter->cur_inode_index = 0;
-
 	new_iter->cur_layer = IN_INODE_READING;
 	for (int i = 0; i < 3; i++) {
 
@@ -290,40 +291,64 @@ int ext2_blkiter_init(struct ext2_blkiter **i, struct ext2_fs *fs, int ino)
 		new_iter->indptr[i].is_layer_read = false;
 	}
     new_iter->previous_blkno = -1;
+	new_iter->inode = fs_xmalloc(sizeof(struct ext2_inode));
+	int r = ext2_read_inode(fs, ino, new_iter->inode);
+	if (r < 0) {
+		ext2_blkiter_free(new_iter);
+		return r;
+	}
+    __u32 inode_size = __le32_to_cpu(new_iter->inode->size);
+	new_iter->blocks_to_read = inode_size / fs->block_size;
+	if (inode_size % fs->block_size != 0) {
+		new_iter->blocks_to_read++;
+	}
 	return 0;
+}
+
+static void ext2_blkiter_switch_layer(struct ext2_blkiter *iter)
+{
+    struct ext2_indptr_layer *indptr = iter->indptr;
+    iter->cur_inode_index++;
+    indptr[iter->cur_layer].cur_block = fs_xmalloc(sizeof(__le32) * iter->max_pointers_in_block);
+    iter->cur_layer++;
+    for (int i = 1; i < (int)iter->cur_layer; i++) {
+        indptr[i].is_layer_read = true;
+    }
 }
 
 // increments the index of the current block in the iterator, and updates the current layer if needed
 static void ext2_blkiter_increment_index(struct ext2_blkiter *iter)
 {
     struct ext2_indptr_layer *indptr = iter->indptr;
-    indptr[iter->cur_layer-1].cur_block_index++;
-	indptr[iter->cur_layer-1].is_layer_read = indptr[iter->cur_layer-1].cur_block_index >= iter->max_pointers_in_block;
-	for (int j=iter->cur_layer-1; j > 0; j--) {
-		if (indptr[j].is_layer_read) {
-			indptr[j-1].cur_block_index++;
-			indptr[j-1].is_layer_read = indptr[j-1].cur_block_index >= iter->max_pointers_in_block;
-		}
-	}
-	if (indptr[LAYER_1-1].is_layer_read) {
-		iter->cur_inode_index++;
-        indptr[iter->cur_layer].cur_block = fs_xmalloc(sizeof(__le32) * iter->max_pointers_in_block);
-		iter->cur_layer++;
-		for (int i = 1; i < (int)iter->cur_layer; i++) {
-			indptr[i].is_layer_read = true;
-		}
-	}
+    int skip = MAX(iter->hole_level, 0);
+    int start = (int)iter->cur_layer - 1 - skip;
+
+    for (int j = start + 1; j < (int)iter->cur_layer; j++) {
+        indptr[j].is_layer_read = true;
+    }
+
+    if (start >= 0) {
+        indptr[start].cur_block_index++;
+        indptr[start].is_layer_read = indptr[start].cur_block_index >= iter->max_pointers_in_block;
+        for (int j = start; j > 0 && indptr[j].is_layer_read; j--) {
+            indptr[j - 1].cur_block_index++;
+            indptr[j - 1].is_layer_read = indptr[j - 1].cur_block_index >= iter->max_pointers_in_block;
+        }
+    }
+    if (start < 0 || indptr[0].is_layer_read)
+        ext2_blkiter_switch_layer(iter);
 }
 
 // reads the next blocks of the each layer if it is needed, and updates the buffers of the iterator
 // returns 1 if successful, 0 if found a hole, or a negative errno code if an error occurred
-int ext2_blkiter_update_buffers(struct ext2_blkiter *iter)
+static int ext2_blkiter_update_buffers(struct ext2_blkiter *iter)
 {
     int r = 1;
     struct ext2_indptr_layer *indptr = iter->indptr;
 	if (indptr[0].is_layer_read) {
         int blkno_to_read = __le32_to_cpu(iter->inode->block_pointers[iter->cur_inode_index]);
         if (blkno_to_read == 0) {
+            iter->hole_level = iter->cur_layer - IN_INODE_READING;
             return 0;
         }
 		indptr[0].is_layer_read = false;
@@ -335,8 +360,10 @@ int ext2_blkiter_update_buffers(struct ext2_blkiter *iter)
 	}
 	for (int i = 1; i < LAYER_3; i++) {
 		if (indptr[i].is_layer_read) {
-            int blkno_to_read = __le32_to_cpu(indptr[i - 1].cur_block[indptr[i - 1].cur_block_index]);
+            struct ext2_indptr_layer *cur_indptr = &indptr[i - 1];
+            int blkno_to_read = __le32_to_cpu(cur_indptr->cur_block[cur_indptr->cur_block_index]);
             if (blkno_to_read == 0) {
+                iter->hole_level = iter->cur_layer - i;
                 return 0;
             }
 			indptr[i].is_layer_read = false;
@@ -350,8 +377,9 @@ int ext2_blkiter_update_buffers(struct ext2_blkiter *iter)
     return r;
 } 
 
-int ext2_blkiter_next(struct ext2_blkiter *iter, int *blkno)
+static int ext2_blkiter_next(struct ext2_blkiter *iter, int *blkno)
 {
+    iter->hole_level = -1;
     struct ext2_indptr_layer *indptr = iter->indptr;
 	if (iter->cur_layer == IN_INODE_READING) {
         __u32 cur_blkno = __le32_to_cpu(iter->inode->block_pointers[iter->cur_inode_index]);
@@ -359,6 +387,9 @@ int ext2_blkiter_next(struct ext2_blkiter *iter, int *blkno)
 			return -EPROTO;
 		}
 		*blkno = cur_blkno;
+        if (cur_blkno == 0) {
+            iter->hole_level = 0;
+        }
 		iter->cur_inode_index++;
 		if (iter->cur_inode_index == DIRECT_BLOCK_NUMBER) {
 			indptr[LAYER_1-1].is_layer_read = true;
@@ -378,10 +409,14 @@ int ext2_blkiter_next(struct ext2_blkiter *iter, int *blkno)
         ext2_blkiter_increment_index(iter);
         return 1;
     }
-    __u32 cur_blkno = __le32_to_cpu(indptr[iter->cur_layer-1].cur_block[indptr[iter->cur_layer-1].cur_block_index]);
+    struct ext2_indptr_layer *cur_indptr = &iter->indptr[iter->cur_layer-1];
+    __u32 cur_blkno = __le32_to_cpu(cur_indptr->cur_block[cur_indptr->cur_block_index]);
 	if (cur_blkno >= __le32_to_cpu(iter->fs->sb.blocks_count)) {
 		return -EPROTO;
 	}
+    if (cur_blkno == 0) {
+        iter->hole_level = 0;
+    }
 	*blkno = cur_blkno;
 	r = 1;
 
@@ -390,20 +425,9 @@ int ext2_blkiter_next(struct ext2_blkiter *iter, int *blkno)
 	return r;
 }
 
-__u32 calculate_hole_size(struct ext2_blkiter *iter)
+static __u32 calculate_hole_size(struct ext2_blkiter *iter)
 {
-    __u32 hole_size = 1;
-    for (int i = iter->cur_layer-1; i >= 0; i--) {
-        if (iter->indptr[i].is_layer_read) {
-            hole_size *= iter->max_pointers_in_block;
-        } else {
-            break;
-        }
-    }
-    if (__le32_to_cpu(iter->inode->block_pointers[iter->cur_inode_index]) == 0) {
-        hole_size *= iter->max_pointers_in_block;
-    }
-    return MIN(hole_size, iter->blocks_to_read);
+    return MIN(ext2_pow(iter->max_pointers_in_block, iter->hole_level), iter->blocks_to_read);
 }
 
 int ext2_blkiter_next_extent(struct ext2_blkiter *iter, struct extent_style_block *extent)

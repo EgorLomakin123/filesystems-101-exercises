@@ -8,7 +8,7 @@
 
 #define COPY_BUF (256 * 1024) // 256 KB is guaranteed to be a multiple of block size
 
-int dump_extent_style_blk(int img, struct extent_style_block* extent_blk, unsigned long *write_offset,
+static int dump_extent_style_blk(int img, struct extent_style_block* extent_blk, unsigned long *write_offset,
 	 int out, struct ext2_fs* fs)
 {
 	int r = 1;
@@ -17,13 +17,13 @@ int dump_extent_style_blk(int img, struct extent_style_block* extent_blk, unsign
 	while(extent_blk->block_count > 0) {
 		if (extent_blk->blkno == 0) {
 			size_t write_size = MIN(COPY_BUF, extent_blk->block_count * block_size);
-			r = pwrite(out, buff, block_size, *write_offset);
+			r = pwrite(out, buff, write_size, *write_offset);
 			if (r < 0) {
 				r = -errno;
 				goto out;
 			}
 			extent_blk->block_count -= write_size / block_size;
-			write_offset += write_size;
+			*write_offset += write_size;
 			continue;
 		} 
 		size_t read_size = MIN(COPY_BUF, extent_blk->block_count * block_size);
@@ -39,8 +39,9 @@ int dump_extent_style_blk(int img, struct extent_style_block* extent_blk, unsign
 			r = -errno;
 			goto out;
 		}
+		extent_blk->blkno += write_size / block_size;
 		extent_blk->block_count -= write_size / block_size;
-		write_offset += write_size;
+		*write_offset += write_size;
 	}
 out:
 	fs_xfree(buff);
@@ -75,6 +76,9 @@ int dump_file(int img, int inode_nr, int out)
 		}
 
 		r = dump_extent_style_blk(img, &extent_block, &write_offset, out, fs);
+		if (r < 0) {
+			goto out;
+		}
 	}
 
 out:
