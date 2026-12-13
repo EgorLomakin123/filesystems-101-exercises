@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(make build *)",
+      "Bash(gcc -std=gnu11 -Wall -Wextra -Werror -I. -I../stdlib -D_GNU_SOURCE -fsyntax-only solution.c)"
+    ]
+  }
+}
